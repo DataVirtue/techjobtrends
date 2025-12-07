@@ -1,0 +1,87 @@
+services:
+  db:
+    image: postgres:15
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-techjobs}
+      POSTGRES_USER: ${POSTGRES_USER:-techjobs}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-techjobs}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - web
+
+  redis:
+    image: redis:7
+    restart: unless-stopped
+    networks:
+      - web
+
+  web:
+    build:
+      context: ./backend
+    command: bash -c "python manage.py migrate --noinput && gunicorn tech_job_trends_project.wsgi:application --bind 0.0.0.0:8000"
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    depends_on:
+      - db
+      - redis
+    volumes:
+      - ./backend:/app
+    networks:
+      - web
+
+  worker:
+    build:
+      context: ./backend
+    command: celery -A tech_job_trends_project worker --loglevel=info
+    env_file:
+      - .env
+    depends_on:
+      - db
+      - redis
+    volumes:
+      - ./backend:/app
+    networks:
+      - web
+
+  beat:
+    build:
+      context: ./backend
+    command: celery -A tech_job_trends_project beat --loglevel=info
+    env_file:
+      - .env
+    depends_on:
+      - db
+      - redis
+    volumes:
+      - ./backend:/app
+    networks:
+      - web
+
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    restart: unless-stopped
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:-admin@admin.com}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:-admin}
+      PGADMIN_CONFIG_SERVER_MODE: 'False'
+      PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED: 'False'
+    ports:
+      - "${PGADMIN_PORT:-5050}:80"
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+    depends_on:
+      - db
+    networks:
+      - web
+
+volumes:
+  postgres_data:
+  pgadmin_data:
+
+networks:
+  web:
+    driver: bridge
