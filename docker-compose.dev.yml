@@ -1,0 +1,60 @@
+services:
+  web:
+    command: >
+      bash -c "python manage.py migrate --noinput && python manage.py runserver 0.0.0.0:8000"
+    ports:
+      - "8000:8000"
+    environment:
+      DEBUG: '1'
+      DJANGO_ALLOWED_HOSTS: '*'
+    env_file:
+      - .env
+    volumes:
+      - ./backend:/app
+    depends_on:
+      - db
+      - redis
+
+# Note: Use together with the base compose file:
+# docker compose -f docker-compose.yml -f docker-compose.dev.yml up --buildworker:
+  worker:
+    build:
+      context: ./backend
+    command: >
+      bash -c "
+        watchmedo auto-restart \
+          --directory=/app \
+          --pattern=*.py \
+          --recursive \
+          -- celery -A tech_job_trends_project worker -l info
+      "
+    env_file:
+      - .env
+    depends_on:
+      - db
+      - redis
+    volumes:
+      - ./backend:/app
+    networks:
+      - web
+
+  beat:
+    build:
+      context: ./backend
+    command: >
+      bash -c "
+        watchmedo auto-restart \
+          --directory=/app \
+          --pattern=*.py \
+          --recursive \
+          -- celery -A tech_job_trends_project beat -l info
+      "
+    env_file:
+      - .env
+    depends_on:
+      - db
+      - redis
+    volumes:
+      - ./backend:/app
+    networks:
+      - web

@@ -1,6 +1,7 @@
 """
 LinkedIn Job Scraper with Proxy Rotation and IP Masking
 """
+import sys
 import time
 import random
 import logging
@@ -125,7 +126,7 @@ class LinkedInScraper:
         
         return None
     
-    def scrape_job_listings(self, keywords: str = "software engineer", location: str = "", limit: int = 25) -> List[Dict]:
+    def scrape_job_listings(self, keywords: str = "software engineer", location: str = "", limit: int = 25,progress_callback=None ) -> List[Dict]:
         """
         Scrape LinkedIn job listings
         
@@ -144,7 +145,10 @@ class LinkedInScraper:
             'location': location,
             'start': 0,
         }
-        
+        logger.info('NOT using selenium scraper to scrape job listings')
+        logger.info("Scraped job...")
+        sys.stdout.flush()
+        sys.stderr.flush()
         # LinkedIn uses pagination with 'start' parameter
         page = 0
         max_pages = (limit // 25) + 1
@@ -152,7 +156,7 @@ class LinkedInScraper:
         while len(jobs) < limit and page < max_pages:
             params['start'] = page * 25
             
-            logger.info(f"Scraping page {page + 1} for keywords: {keywords}")
+            logger.info(f"Scraping page {page + 1} for keywords!!!: {keywords}")
             
             response = self.make_request(self.jobs_url, params=params)
             
@@ -180,6 +184,15 @@ class LinkedInScraper:
                     job_data = self._extract_job_data(card)
                     if job_data:
                         jobs.append(job_data)
+                        if progress_callback:
+                            logger.info(f"Updating progress: {len(jobs)}/{limit}")
+                            progress_callback(
+                                len(jobs),   # current count
+                                limit,       # total expected
+                                job_data     # optional job meta
+                            )
+                    logger.info(f"Scraped job: {job_data.get('job_title')} at {job_data.get('company_name')}")
+
                 except Exception as e:
                     logger.error(f"Error extracting job data: {e}")
                     continue

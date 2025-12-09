@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Job Scraper UI</title>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 24px; background: #f6f7fb; color: #222; }
+    h1 { margin-bottom: 8px; }
+    form { background: #fff; padding: 16px; border-radius: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
+    label { display: block; margin: 8px 0 4px; font-weight: 600; }
+    input[type="text"], input[type="number"] { width: 100%; padding: 8px; border: 1px solid #ccc; border-radius: 4px; }
+    .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+    .actions { margin-top: 12px; display: flex; align-items: center; gap: 12px; }
+    button { padding: 10px 14px; background: #2563eb; color: #fff; border: none; border-radius: 6px; cursor: pointer; }
+    button:disabled { background: #9db8ff; cursor: not-allowed; }
+    .status { margin-top: 12px; padding: 10px; border-radius: 6px; background: #eef2ff; border: 1px solid #c7d2fe; display: none; }
+    .jobs { margin-top: 18px; }
+    .job-card { background: #fff; padding: 12px; border-radius: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); margin-bottom: 12px; }
+    .job-card h3 { margin: 0 0 6px; }
+    .job-card a { color: #2563eb; text-decoration: none; }
+    .job-card small { color: #555; }
+  </style>
+</head>
+<body>
+  <h1>LinkedIn Job Scraper</h1>
+  <p>Enter keywords and location, then scrape and view the latest results.</p>
+
+  <form id="scrapeForm">
+    {% csrf_token %}
+    <div class="row">
+      <div>
+        <label for="keywords">Keywords</label>
+        <input id="keywords" name="keywords" type="text" placeholder='e.g. "software engineer OR software developer django postgresql python"' required />
+      </div>
+      <div>
+        <label for="location">Location</label>
+        <input id="location" name="location" type="text" placeholder='e.g. "Remote" or "New York, NY"' />
+      </div>
+      <div>
+        <label for="limit">Limit</label>
+        <input id="limit" name="limit" type="number" min="1" max="200" value="25" />
+      </div>
+    </div>
+    <div class="actions">
+      <label><input type="checkbox" id="use_selenium" name="use_selenium" /> Use Selenium</label>
+      <button type="submit" id="submitBtn">Scrape Now</button>
+      <button type="button" id="cancelBtn" style="display:none; background:#e11d48;">Dismiss</button>
+    </div>
+    <div id="status" class="status"></div>
+  </form>
+
+  <div class="jobs" id="jobs"></div>
+
+  <script>
+    const form = document.getElementById('scrapeForm');
+    const statusBox = document.getElementById('status');
+    const jobsBox = document.getElementById('jobs');
+    const submitBtn = document.getElementById('submitBtn');
+    const cancelBtn = document.getElementById('cancelBtn');
+
+    let currentTaskId = null;
+    let statusTimer = null;
+    let jobStreamTimer = null;
+    let lastJobIndex = 0;
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      submitBtn.disabled = true;
+      cancelBtn.style.display = 'inline-block';
+      statusBox.style.display = 'block';
+      statusBox.textContent = 'Scraping... This may take a moment.';
+      jobsBox.innerHTML = '';
+
+      const payload = {
+        keywords: document.getElementById('keywords').value,
+        location: document.getElementById('location').value,
+        limit: document.getElementById('limit').value,
+        use_selenium: document.getElementById('use_selenium').checked,
+      };
+
+      try {
+        // If there is an existing task running, clear its redis stream so new query starts fresh
+        if (currentTaskId) {
+          try {
+            await fetch('/ui/clear_jobs/', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ task_id: currentTaskId }),
+            });
+          } catch (e) {
+            console.warn('Could not clear previous task jobs', e);
+          }
+          stopJobStream();
+          lastJobIndex = 0;
+        }
+        const res = await fetch('/ui/scrape/', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+          const text = await res.text();
+          throw new Error(`HTTP ${res.status}: ${text || 'Request failed'}`);
+        }
+        const data = await res.json();
+        console.log('Scrape response:', data);
+
+        if (data.status !== 'queued') {
+          throw new Error(data.message || 'Unexpected error');
+        }
+
+        // Start polling for status and job stream
+        const taskId = data.task_id;
+        currentTaskId = taskId;
+        statusBox.textContent = `Scrape now queued. Task ID: ${taskId}`;
+        pollStatus(taskId);
+        startJobStream(taskId);
+      } catch (err) {
+        statusBox.textContent = `Error: ${err.message}`;
+        submitBtn.disabled = false;
+        cancelBtn.style.display = 'none';
+      } finally {
+      }
+    });
+
+    cancelBtn.addEventListener('click', async () => {
+      if (!currentTaskId) return;
+      cancelBtn.disabled = true;
+      try {
+        const res = await fetch('/ui/cancel/', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ task_id: currentTaskId }),
+        });
+        if (!res.ok) {
+          const text = await res.text();
+          throw new Error(`HTTP ${res.status}: ${text || 'Request failed'}`);
+        }
+        statusBox.textContent = 'Dismissed. Jobs found so far are kept.';
+      } catch (err) {
+        statusBox.textContent = `Dismiss error: ${err.message}`;
+      } finally {
+        stopPolling();
+        // clear redis stream for this task and stop listening
+        try {
+          await fetch('/ui/clear_jobs/', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ task_id: currentTaskId }),
+          });
+        } catch (e) {
+          // ignore
+        }
+        stopJobStream();
+        submitBtn.disabled = false;
+        cancelBtn.style.display = 'none';
+        cancelBtn.disabled = false;
+        currentTaskId = null;
+      }
+    });
+
+    // Poll redis for new job items and append them as they arrive
+    function startJobStream(taskId) {
+      stopJobStream();
+      lastJobIndex = 0;
+      const tick = async () => {
+        if (!taskId) return;
+        try {
+          const res = await fetch(`/ui/stream_jobs/?task_id=${taskId}&last_index=${lastJobIndex}`);
+          console.log('Stream jobs response:', res);
+          if (!res.ok) return;
+          const data = await res.json();
+          const jobs = data.jobs || [];
+          console.log('Stream jobs data:', data);
+          if (jobs.length) {
+            renderJobsAppend(jobs);
+            lastJobIndex = data.next_index || (lastJobIndex + jobs.length);
+          }
+        } catch (e) {
+          // ignore transient errors
+        }
+      };
+      // poll immediately then every 1.5s
+      tick();
+      jobStreamTimer = setInterval(tick, 1500);
+    }
+
+    function stopJobStream() {
+      if (jobStreamTimer) {
+        clearInterval(jobStreamTimer);
+        jobStreamTimer = null;
+      }
+    }
+
+    async function pollStatus(taskId) {
+      stopPolling();
+      let done = false;
+      const tick = async () => {
+        if (done || !currentTaskId) return;
+        try {
+          const res = await fetch(`/ui/status/?task_id=${taskId}`);
+          if (!res.ok) {
+            const text = await res.text();
+            throw new Error(`HTTP ${res.status}: ${text || 'Request failed'}`);
+          }
+          const data = await res.json();
+          console.log('Status response: json data', data);
+          if (data.state === 'PROGRESS' && data.progress) {
+            const { current = 0, total = 0 } = data.progress;
+            const pct = total ? Math.round((current / total) * 100) : 0;
+            const detail = total ? `${pct}% (${current}/${total})` : `${current} items`;
+            statusBox.textContent = `Scraping now... ${detail}`;
+            renderJobs((data.progress && data.progress.jobs) || []);
+            if (total && current >= total) {
+              // wait for SUCCESS to finalize
+            }
+          } else if (data.state === 'SUCCESS') {
+            done = true;
+            const summary = data.result || {};
+            statusBox.textContent = `Done. Scraped ${summary.scraped || 0}, saved ${summary.saved || 0}, skipped ${summary.skipped || 0}, errors ${summary.errors || 0}.`;
+            renderJobs((summary.progress_jobs || summary.jobs || []));
+            submitBtn.disabled = false;
+            cancelBtn.style.display = 'none';
+            currentTaskId = null;
+            return;
+          } else if (data.state === 'FAILURE') {
+            done = true;
+            statusBox.textContent = `Error: ${data.error || 'Task failed'}`;
+            submitBtn.disabled = false;
+            cancelBtn.style.display = 'none';
+            currentTaskId = null;
+            return;
+          } else if (data.state === 'REVOKED' || data.state === 'RETRY') {
+            statusBox.textContent = `State: ${data.state}`;
+          } else {
+            statusBox.textContent = `State: ${data.state}`;
+          }
+        } catch (err) {
+          done = true;
+          statusBox.textContent = `Error: ${err.message}`;
+          submitBtn.disabled = false;
+          cancelBtn.style.display = 'none';
+          currentTaskId = null;
+          return;
+        }
+        statusTimer = setTimeout(tick, 2000);
+      };
+      tick();
+    }
+
+    function stopPolling() {
+      if (statusTimer) {
+        clearTimeout(statusTimer);
+        statusTimer = null;
+      }
+    }
+
+    function renderJobs(jobs) {
+      if (!jobs.length) {
+        jobsBox.innerHTML = '<p>No jobs returned yet.</p>';
+        return;
+      }
+      jobsBox.innerHTML = jobs.map(job => `
+        <div class="job-card">
+          <h3>${job.job_title || 'Untitled'} </h3>
+          <div><small>${job.company_name || 'Unknown'}</small></div>
+          <div><a href="${job.url}" target="_blank" rel="noopener noreferrer">View posting</a></div>
+          <p>${job.job_description || ''}</p>
+        </div>
+      `).join('');
+    }
+
+    function renderJobsAppend(jobs) {
+      if (!jobs || !jobs.length) return;
+      const html = jobs.map(job => `
+        <div class="job-card">
+          <h3>${job.job_title || 'Untitled'} </h3>
+          <div><small>${job.company_name || 'Unknown'}</small></div>
+          <div><a href="${job.url}" target="_blank" rel="noopener noreferrer">View posting</a></div>
+          <p>${job.job_description || ''}</p>
+        </div>
+      `).join('');
+      // append to existing jobs
+      if (!jobsBox.innerHTML || jobsBox.innerHTML.trim() === '' || jobsBox.innerHTML.includes('No jobs returned yet.')) {
+        jobsBox.innerHTML = html;
+      } else {
+        jobsBox.insertAdjacentHTML('beforeend', html);
+      }
+    }
+  </script>
+</body>
+</html>
+

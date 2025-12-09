@@ -6,12 +6,15 @@ import time
 import random
 import logging
 from typing import List, Dict, Optional
+import json
+import redis
+from django.conf import settings
 
 import undetected_chromedriver as uc
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-from selenium.common.exceptions import TimeoutException, NoSuchElementException
+from selenium.common.exceptions import TimeoutException, NoSuchElementException, StaleElementReferenceException
 from django.conf import settings
 
 logger = logging.getLogger(__name__)
@@ -54,7 +57,7 @@ class LinkedInSeleniumScraper:
             logger.error(f"Failed to setup Chrome driver: {e}")
             return False
     
-    def scrape_job_listings(self, keywords: str = "software engineer", location: str = "", limit: int = 25) -> List[Dict]:
+    def scrape_job_listings(self, keywords: str = "software engineer", location: str = "", limit: int = 25, stream_task_id: Optional[str] = None) -> List[Dict]:
         """
         Scrape LinkedIn job listings using Selenium
         
@@ -68,8 +71,20 @@ class LinkedInSeleniumScraper:
         """
         if not self._setup_driver():
             return []
-        
+        print('using selenium scraper to scrape job listings')
         jobs = []
+        # Setup redis client if a stream_task_id is provided
+        redis_client = None
+        list_key = None
+        set_key = None
+        if stream_task_id:
+            try:
+                redis_url = getattr(settings, 'CELERY_BROKER_URL', None) or getattr(settings, 'REDIS_URL', 'redis://redis:6379/0')
+                redis_client = redis.Redis.from_url(redis_url)
+                list_key = f"scrape:{stream_task_id}:jobs"
+                set_key = f"scrape:{stream_task_id}:jobids"
+            except Exception:
+                redis_client = None
         
         try:
             # Construct LinkedIn jobs search URL
@@ -111,16 +126,37 @@ class LinkedInSeleniumScraper:
                     pass
                 
                 # Extract jobs from current view
+                # We'll re-query the list each iteration and access by index to avoid stale element references
                 job_cards = self.driver.find_elements(By.CSS_SELECTOR, "div.job-search-card, li.jobs-search-results__list-item")
-                
-                for card in job_cards:
+
+                for i in range(len(job_cards)):
                     if len(jobs) >= limit:
                         break
-                    
+
                     try:
+                        # Re-find cards each iteration to get a fresh WebElement reference
+                        current_cards = self.driver.find_elements(By.CSS_SELECTOR, "div.job-search-card, li.jobs-search-results__list-item")
+                        if i >= len(current_cards):
+                            break
+                        card = current_cards[i]
+
                         job_data = self._extract_job_data_selenium(card)
-                        if job_data and job_data not in jobs:  # Avoid duplicates
+                        # Immediately try to fetch full description so we can stream the complete job
+                        if job_data and job_data.get('url'):
+                            try:
+                                job_data['job_description'] = self._scrape_job_description_selenium(job_data['url'])
+                            except Exception:
+                                # ignore description errors
+                                job_data['job_description'] = job_data.get('job_description', '') or ''
+
+                        if job_data and job_data not in jobs:  # Avoid duplicates in the returned list
                             jobs.append(job_data)
+
+    
+                    except StaleElementReferenceException:
+                        # The card became stale between queries; skip this index and continue
+                        logger.debug(f"Stale element at index {i}, skipping")
+                        continue
                     except Exception as e:
                         logger.error(f"Error extracting job data: {e}")
                         continue
@@ -150,48 +186,59 @@ class LinkedInSeleniumScraper:
     
     def _extract_job_data_selenium(self, card) -> Optional[Dict]:
         """Extract job data from a Selenium WebElement"""
-        try:
-            # Extract job title
+        # Selenium can raise StaleElementReferenceException when the DOM changes; retry a few times
+        attempts = 3
+        for attempt in range(attempts):
             try:
-                title_elem = card.find_element(By.CSS_SELECTOR, "h3.base-search-card__title, a.base-card__full-link")
-                job_title = title_elem.text.strip()
-            except NoSuchElementException:
+                # Extract job title
                 try:
-                    title_elem = card.find_element(By.CSS_SELECTOR, "h3, a")
+                    title_elem = card.find_element(By.CSS_SELECTOR, "h3.base-search-card__title, a.base-card__full-link")
                     job_title = title_elem.text.strip()
                 except NoSuchElementException:
-                    job_title = "N/A"
-            
-            # Extract company name
-            try:
-                company_elem = card.find_element(By.CSS_SELECTOR, "h4.base-search-card__subtitle, a.hidden-nested-link")
-                company_name = company_elem.text.strip()
-            except NoSuchElementException:
+                    try:
+                        title_elem = card.find_element(By.CSS_SELECTOR, "h3, a")
+                        job_title = title_elem.text.strip()
+                    except NoSuchElementException:
+                        job_title = "N/A"
+
+                # Extract company name
                 try:
-                    company_elem = card.find_element(By.CSS_SELECTOR, "h4, span.job-search-card__subtitle")
+                    company_elem = card.find_element(By.CSS_SELECTOR, "h4.base-search-card__subtitle, a.hidden-nested-link")
                     company_name = company_elem.text.strip()
                 except NoSuchElementException:
-                    company_name = "N/A"
-            
-            # Extract job URL
-            job_url = ""
-            try:
-                link_elem = card.find_element(By.CSS_SELECTOR, "a.base-card__full-link, a")
-                href = link_elem.get_attribute('href')
-                if href:
-                    job_url = href
-            except NoSuchElementException:
-                pass
-            
-            return {
-                'job_title': job_title,
-                'company_name': company_name,
-                'url': job_url,
-                'job_description': "",  # Will be filled later
-            }
-        except Exception as e:
-            logger.error(f"Error in _extract_job_data_selenium: {e}")
-            return None
+                    try:
+                        company_elem = card.find_element(By.CSS_SELECTOR, "h4, span.job-search-card__subtitle")
+                        company_name = company_elem.text.strip()
+                    except NoSuchElementException:
+                        company_name = "N/A"
+
+                # Extract job URL
+                job_url = ""
+                try:
+                    link_elem = card.find_element(By.CSS_SELECTOR, "a.base-card__full-link, a")
+                    href = link_elem.get_attribute('href')
+                    if href:
+                        job_url = href
+                except NoSuchElementException:
+                    pass
+
+                return {
+                    'job_title': job_title,
+                    'company_name': company_name,
+                    'url': job_url,
+                    'job_description': "",  # Will be filled later
+                }
+            except StaleElementReferenceException:
+                # Element became stale; wait a bit and retry
+                logger.debug(f"StaleElementReferenceException on card, retrying ({attempt+1}/{attempts})")
+                time.sleep(random.uniform(0.5, 1.0))
+                continue
+            except Exception as e:
+                logger.error(f"Error in _extract_job_data_selenium: {e}")
+                return None
+
+        logger.warning("_extract_job_data_selenium: giving up after retries due to stale element")
+        return None
     
     def _scrape_job_description_selenium(self, job_url: str) -> str:
         """Scrape job description from detail page"""
