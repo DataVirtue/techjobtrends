@@ -30,6 +30,8 @@ services:
       - redis
     volumes:
       - ./backend:/app
+      - ./media:/vol/media
+      - static_volume:/vol/static
     networks:
       - web
 
@@ -81,6 +83,7 @@ services:
 volumes:
   postgres_data:
   pgadmin_data:
+  static_volume:
 
 networks:
   web:
