@@ -1,0 +1,19 @@
+
+<main>
+<div class="container">
+        <ul class="messages">
+            {% for message in messages %}
+                <!-- message.tags will be 'success', 'error', 'warning', etc. -->
+                <li{% if message.tags %} class="alert alert-{{ message.tags }}"{% endif %}>
+                    {{ message }}
+                </li>
+            {% endfor %}
+        </ul>
+    </div>
+    <h2>Register User</h2>
+    <form method="post">
+        {% csrf_token %}
+        {{ form.as_p }}
+        <button type="submit">Register</button>
+    </form>
+</main>

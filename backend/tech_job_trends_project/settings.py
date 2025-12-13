@@ -93,3 +93,4 @@ LINKEDIN_PROXIES = env('LINKEDIN_PROXIES', default='').split(',') if env('LINKED
 LINKEDIN_SCRAPE_DELAY = env.int('LINKEDIN_SCRAPE_DELAY', default=5)  # Delay between requests in seconds
 LINKEDIN_MAX_RETRIES = env.int('LINKEDIN_MAX_RETRIES', default=3)
 LINKEDIN_USE_UNDETECTED_CHROME = env.bool('LINKEDIN_USE_UNDETECTED_CHROME', default=True)
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")

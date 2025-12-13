@@ -1,8 +1,10 @@
 import json
+from urllib import request
 from django.http import JsonResponse
 from django.shortcuts import render
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
+from tech_job_trends.forms.user_forms import LoginUserForm, RegisterUserForm
 from celery.result import AsyncResult
 from celery import current_app
 from .models import JobTrend, Job
@@ -10,12 +12,27 @@ from .tasks import scrape_linkedin_jobs, run_scrape
 import json
 import redis
 from django.conf import settings
-
+from tech_job_trends.models import Resume,Skill
+from tech_job_trends.forms import ResumeUploadForm
+from django.contrib import messages
+from .llm_handler import LlmHandler
+from .utils import process_extracted_skills
+import pdfplumber
 
 def index(request):
     items = list(JobTrend.objects.all().values('title', 'count'))
     return JsonResponse({'data': items})
 
+
+
+def extract_pdf_text(pdf_path: str) -> str:
+    text_blob = []
+    with pdfplumber.open(pdf_path) as pdf:
+        for page in pdf.pages:
+            page_text = page.extract_text()
+            if page_text:
+                text_blob.append(page_text)
+    return "\n".join(text_blob)
 
 @csrf_exempt
 @require_http_methods(["POST"])
@@ -267,3 +284,52 @@ def clear_task_jobs(request):
         return JsonResponse({'status': 'error', 'message': 'Invalid JSON'}, status=400)
     except Exception as e:
         return JsonResponse({'status': 'error', 'message': str(e)}, status=500)
+
+
+def upload_resume(request):
+    """Simple UI to upload a resume file."""
+    # use forms to handle file upload in real implementation
+    form = ResumeUploadForm()
+    if request.method == "POST":
+        form = ResumeUploadForm(request.POST, request.FILES)
+        if form.is_valid():
+            resume = form.save()
+            resume_file = form.cleaned_data.get('file')
+            resume_text = extract_pdf_text(resume_file)
+            handler = LlmHandler()
+            skills = handler.extract_skills(resume_text)
+
+            process_extracted_skills(resume, skills)
+            messages.success(request, "Resume uploaded successfully.")
+            return render(request, "tech_job_trends/upload_resume.html", {'form': form, 'message': 'Resume uploaded successfully.','llm_response':skills})
+    
+    # process pdf to text blob 
+    #extract skills, experience, etc.
+    # store in Resume model linked to User
+
+    return render(request, "tech_job_trends/upload_resume.html", {'form': form})
+
+def register_user(request):
+    """Simple UI to register a new user."""
+    form = RegisterUserForm()
+    if request.method == "POST":
+        form = RegisterUserForm(request.POST)
+        if form.is_valid():
+            form.save()
+            messages.success(request, "User registered successfully.")
+            return render(request, "tech_job_trends/register.html", {'form': form, 'message': 'User registered successfully.'})
+        
+    return render(request, "tech_job_trends/register.html", {'form': form})
+
+def login_user(request):
+    """Simple UI to login a user."""
+    form = LoginUserForm()
+    if request.method == "POST":
+        form = LoginUserForm(request.POST)
+        if form.is_valid():
+            # Perform login logic here (e.g., set session)
+            request.session['user_id'] = form.cleaned_data['username']
+            messages.success(request, "User logged in successfully.")
+            return render(request, "tech_job_trends/login.html", {'form': form, 'message': 'User logged in successfully.'})
+    
+    return render(request, "tech_job_trends/login.html", {'form': form})

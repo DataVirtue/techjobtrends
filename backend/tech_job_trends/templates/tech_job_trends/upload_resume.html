@@ -1,0 +1,21 @@
+<div>
+    <div class="container">
+        <ul class="messages">
+            {% for message in messages %}
+                <!-- message.tags will be 'success', 'error', 'warning', etc. -->
+                <li{% if message.tags %} class="alert alert-{{ message.tags }}"{% endif %}>
+                    {{ message }}
+                </li>
+            {% endfor %}
+        </ul>
+    </div>
+    <h2>Upload Resume</h2>
+    <form method="post" enctype="multipart/form-data">
+        {% csrf_token %}
+        {{ form.as_p }}
+        <button type="submit">Upload</button>
+    </form>
+    <div>
+        {{llm_response}}
+    </div>
+</div>
