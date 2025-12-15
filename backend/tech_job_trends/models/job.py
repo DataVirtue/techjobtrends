@@ -7,6 +7,8 @@ class Job(models.Model):
     url = models.URLField(max_length=1000)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+    is_skill_extraction_complete = models.BooleanField()
+
 
     class Meta:
         ordering = ['-created_at']

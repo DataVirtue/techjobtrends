@@ -299,7 +299,7 @@ def upload_resume(request):
             handler = LlmHandler()
             skills = handler.extract_skills(resume_text)
 
-            process_extracted_skills(resume, skills)
+            process_extracted_skills(resume,'resume', skills)
             messages.success(request, "Resume uploaded successfully.")
             return render(request, "tech_job_trends/upload_resume.html", {'form': form, 'message': 'Resume uploaded successfully.','llm_response':skills})
     

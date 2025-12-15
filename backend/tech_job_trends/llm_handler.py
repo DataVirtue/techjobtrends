@@ -1,9 +1,13 @@
 import json
 import re
+from time import sleep
 from groq import Groq
 import pdfplumber
 import os
 from tech_job_trends_project.settings  import GROQ_API_KEY
+from tech_job_trends.models import Job,JobSkill
+from .utils import process_extracted_skills
+
 
 class LlmHandler:
     MODEL = "llama-3.1-8b-instant"
@@ -116,3 +120,18 @@ Text:
 
             if "aliases" not in item or not isinstance(item["aliases"], list):
                 raise ValueError("Skill missing 'aliases'")
+
+
+    def process_scraped_jobs(self):
+        jobs = Job.objects.filter(is_skill_extraction_complete=False)[:10]
+        total_pending= len(jobs)
+        processed=0
+        for job in jobs:
+            skils_data = self.extract_skills(job.job_description)
+            process_extracted_skills(target_object=job,target_type='job',skills_data=skils_data)
+            processed+=1
+            print(f"Processed {processed}/{total_pending}")
+            job.is_skill_extraction_complete=True
+            job.save()
+            sleep(2)
+            
